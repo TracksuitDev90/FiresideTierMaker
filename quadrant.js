@@ -238,6 +238,11 @@
     zone.dataset.customColor = hexColor;
   }
 
+  /* Quoted + escaped, so brackets or quotes in an address can't break the CSS */
+  function cssUrl(src){
+    return 'url("' + String(src).replace(/["\\\n\r]/g, function(c){ return '\\' + c.charCodeAt(0).toString(16) + ' '; }) + '")';
+  }
+
   /* ---------- Build a compact dot+name pin for quadrant use ---------- */
   function buildQuadrantPin(name, bgColor, isImage, imgSrc, imgAlt){
     var pin = document.createElement('div');
@@ -251,7 +256,7 @@
     var dot = document.createElement('span');
     dot.className = 'q-pin-dot';
     if(isImage && imgSrc){
-      dot.style.backgroundImage = 'url(' + imgSrc + ')';
+      dot.style.backgroundImage = cssUrl(imgSrc);
       dot.style.backgroundSize = 'cover';
       dot.style.backgroundPosition = 'center';
     } else {
@@ -521,6 +526,7 @@
       _rafId = requestAnimationFrame(rafLoop);
 
       function move(ev){
+        if(ev.pointerId !== e.pointerId) return; // a second finger isn't this drag
         ev.preventDefault();
         // Delta from last move — immune to zone rect drift, zoom, scroll
         var dx = ev.clientX - _lastClientX;
@@ -576,12 +582,14 @@
 
       // A cancelled drag (incoming call, browser gesture takeover) must never
       // commit a move — snap back to where the pin started.
-      function cancel(){
+      function cancel(ev){
+        if(ev.pointerId !== e.pointerId) return;
         detachDragListeners();
         try{ restoreOrigin(); } finally { releaseDragChrome(); }
       }
 
       function up(ev){
+        if(ev.pointerId !== e.pointerId) return;
         detachDragListeners();
 
         // Critical cleanup in finally block to prevent stuck state
@@ -696,9 +704,11 @@
     // quadrant mode (the zones are emptied on the way out, and saving that
     // empty state is what used to wipe every placement).
     if(prevMode === 'quadrant' && mode !== 'quadrant' && qBoard){
-      clearTimeout(_qSaveTimeout);
+      clearTimeout(_qSaveTimeout); _qSaveTimeout = null;
       saveQuadrantData();
     }
+    // A pick made in one mode doesn't carry over into the next
+    $$('.token.selected').forEach(function(t){ t.classList.remove('selected'); });
     currentMode = mode;
     var tierBoard = $('#tierBoard');
     if(!qBoard) return;
@@ -735,7 +745,7 @@
       document.body.classList.remove('quadrant-mode');
       if(tierBoard) tierBoard.classList.remove('hidden-mode');
       qBoard.classList.remove('active');
-      if(typeof showPromptStack === 'function') showPromptStack();
+      if(typeof syncPromptStack === 'function') syncPromptStack();
       // Tier labels fitted while the board was hidden had no real size to
       // measure — refit now that it's visible again.
       if(typeof window.refitAllLabels === 'function') requestAnimationFrame(window.refitAllLabels);
@@ -752,11 +762,7 @@
     // Update control button labels for the active mode
     var isQ = (mode === 'quadrant');
     var isB = (mode === 'battles');
-    var saveBtn = $('#saveBtn');
-    if(saveBtn){
-      var saveTxt = saveBtn.querySelector('span:last-child');
-      if(saveTxt) saveTxt.textContent = isQ ? 'Save Chart' : isB ? 'Save Bracket' : 'Save Tierlist';
-    }
+    if(typeof window.setSaveLabel === 'function') window.setSaveLabel(isQ ? 'Save Chart' : isB ? 'Save Bracket' : 'Save Tierlist');
     var clearBtn = $('#trashClear');
     if(clearBtn){
       var clearTxt = clearBtn.querySelector('span:last-child');
@@ -802,7 +808,9 @@
           entry.type = 'image';
           // Persist a tiny IndexedDB reference when we have one — inlining
           // base64 here can blow the localStorage quota and lose the save.
-          entry.src = pin.dataset.imgKey ? ('idb:' + pin.dataset.imgKey) : (pin.dataset.pinSrc || '');
+          // (Browsers that refuse IndexedDB get the picture itself instead.)
+          var inline = pin.dataset.pinSrc && typeof window.idbUsable === 'function' && !window.idbUsable();
+          entry.src = (pin.dataset.imgKey && !inline) ? ('idb:' + pin.dataset.imgKey) : (pin.dataset.pinSrc || '');
           entry.alt = pin.dataset.pinAlt || '';
         } else {
           entry.type = 'name';
@@ -868,7 +876,7 @@
                       if(!dataUrl) return;
                       var dot = p.querySelector('.q-pin-dot');
                       if(dot){
-                        dot.style.backgroundImage = 'url(' + dataUrl + ')';
+                        dot.style.backgroundImage = cssUrl(dataUrl);
                         dot.style.backgroundSize = 'cover';
                         dot.style.backgroundPosition = 'center';
                       }
@@ -908,6 +916,7 @@
   function clearQuadrants(){
     // Snapshot the saved state so the toast can offer an Undo lifeline
     var backup = null;
+    flushQuadrantSave(); // include edits made just now
     try{ backup = localStorage.getItem(QUADRANT_STORAGE_KEY); }catch(e){}
     // Remove all quadrant pins
     qZones.forEach(function(z){
@@ -930,9 +939,11 @@
     try{ localStorage.removeItem(QUADRANT_STORAGE_KEY); }catch(e){}
     if(typeof showSaveToast === 'function'){
       if(backup){
+        if(typeof _gcProtectedJson !== 'undefined') _gcProtectedJson.push(backup); // keep its images while Undo is possible
         showSaveToast('Quadrants cleared', false, {label:'Undo', onClick:function(){
           try{ localStorage.setItem(QUADRANT_STORAGE_KEY, backup); }catch(e){}
-          loadQuadrantData();
+          // Elsewhere the chart isn't on the page — it loads when it's opened
+          if(currentMode === 'quadrant') loadQuadrantData();
         }});
       } else {
         showSaveToast('Quadrants cleared');
@@ -950,10 +961,49 @@
     if(currentMode !== 'quadrant') return;
     clearTimeout(_qSaveTimeout);
     _qSaveTimeout = setTimeout(function(){
-      if(currentMode !== 'quadrant') return;
-      saveQuadrantData();
+      flushQuadrantSave();
       if(typeof updateTrayCount === 'function') updateTrayCount();
     }, 800);
+  }
+  // Write any pending change right now
+  function flushQuadrantSave(){
+    if(!_qSaveTimeout) return;
+    clearTimeout(_qSaveTimeout); _qSaveTimeout = null;
+    if(currentMode !== 'quadrant') return;
+    if(typeof _saveFrozen !== 'undefined' && _saveFrozen) return;
+    saveQuadrantData();
+  }
+
+  /* A web image that was already pinned has just been saved on this device and
+     changed identity: move its pins over, or they'd lose their tray token. */
+  function relinkInlinedImage(tok, oldSrc){
+    var oldKey = 'i:' + oldSrc, newKey = trayTokenKey(tok);
+    var img = tok.querySelector('img'), imgKey = tok.dataset.imgKey || '';
+    if(!img || newKey === oldKey) return;
+    if(currentMode === 'quadrant'){
+      $$('.q-pin', qBoard).forEach(function(pin){
+        if(pin.dataset.sourceKey !== oldKey) return;
+        pin.dataset.sourceKey = newKey;
+        pin.dataset.pinSrc = img.src;
+        if(imgKey) pin.dataset.imgKey = imgKey;
+        $('.q-pin-dot', pin).style.backgroundImage = cssUrl(img.src);
+      });
+      syncTrayVisibility();
+      scheduleQuadrantSave();
+      return;
+    }
+    // The chart isn't on the page — update its saved copy
+    if(!imgKey) return;
+    try{
+      var data = JSON.parse(localStorage.getItem(QUADRANT_STORAGE_KEY)), changed = false;
+      Q_POSITIONS.forEach(function(pos){
+        ((data && data.zones && data.zones[pos]) || []).forEach(function(p){
+          if(!p || p.sourceKey !== oldKey) return;
+          p.sourceKey = newKey; p.src = 'idb:' + imgKey; changed = true;
+        });
+      });
+      if(changed && typeof window.safeSetItem === 'function') window.safeSetItem(QUADRANT_STORAGE_KEY, JSON.stringify(data));
+    }catch(_){}
   }
 
   /* ---------- Observe quadrant zone mutations for auto-save ---------- */
@@ -991,6 +1041,7 @@
 
       var clone = panel.cloneNode(true);
       clone.removeAttribute('id');
+      clone.classList.add('export-root');
       clone.style.width = '1200px';
       clone.style.maxWidth = '1200px';
       clone.style.boxShadow = 'none';
@@ -1017,7 +1068,7 @@
 
       // Hide prompt stack and edit chrome
       var style = document.createElement('style');
-      style.textContent = [
+      style.textContent = window.scopeExportCss([
         '.prompt-stack-wrap, .prompt-browse, .title-pen, .token-del, .q-pin-del, .mode-toggle-wrap, #battleBoard, .empty-hint{display:none !important}',
         '.board-title-wrap{display:block !important;text-align:center !important;margin-bottom:20px !important}',
         '.board-title{display:block !important;text-align:center !important;font-size:28px !important;white-space:normal !important;word-wrap:break-word !important;overflow-wrap:break-word !important}',
@@ -1029,7 +1080,7 @@
         '.q-grid-wrap{min-height:500px !important}',
         '.q-zone{min-height:240px !important;overflow:visible !important}',
         '.q-axis-label{font-size:16px !important}'
-      ].join('\n');
+      ].join('\n'));
       // Inject font @font-face CSS directly into the clone so the SVG renderer can resolve them
       if (typeof _bowlbyFontFaceCSS === 'string' && _bowlbyFontFaceCSS) style.textContent = _bowlbyFontFaceCSS + '\n' + style.textContent;
       if (typeof _montserratFontFaceCSS === 'string' && _montserratFontFaceCSS) style.textContent = _montserratFontFaceCSS + '\n' + style.textContent;
@@ -1059,6 +1110,7 @@
   on(document,'keydown',function(e){
     if(currentMode !== 'quadrant') return;
     if(isEditingTarget(e.target)) return;
+    if(typeof modalOpen === 'function' && modalOpen()) return; // keys belong to the dialog
 
     var focused = document.activeElement;
     var focusPin = (focused && focused.classList && focused.classList.contains('q-pin') &&
@@ -1278,6 +1330,7 @@
     // Backdrop handler
     function backdrop(ev){
       if(ev.target.closest('.radial-option') || ev.target.closest('.radial-close') || ev.target.closest('.radial-options')) return;
+      if(typeof swallowNextClick === 'function') swallowNextClick();
       if(typeof closeRadial === 'function') closeRadial();
     }
     radial.addEventListener('pointerdown', backdrop, {passive:false});
@@ -1414,6 +1467,8 @@
 
   /* Expose globals so script.js keyboard handler can call them */
   window.scheduleQuadrantSave = function(){ scheduleQuadrantSave(); };
+  window.flushQuadrantSave = flushQuadrantSave;
+  window.qImageInlined = relinkInlinedImage;
   window.refitQToken = function(tok){ refitQToken(tok); };
   window.bringQTokenToFront = function(tok){ bringToFront(tok); };
   window.clampQPosition = function(x,y,w,h,sz,zone,pinEl){ return clampQPosition(x,y,w,h,sz,zone,pinEl); };
