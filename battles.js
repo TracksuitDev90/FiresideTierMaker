@@ -99,7 +99,9 @@
     return CATEGORIES[Math.floor(Math.random()*CATEGORIES.length)];
   }
 
+  function inBattleMode(){ return document.body.classList.contains('battle-mode'); }
   function updateBattleUndoBtn(){
+    if(!inBattleMode()) return; // the button belongs to the other chart modes there
     var u = document.getElementById('undoBtn');
     if(!u) return;
     u.disabled = !battleState || battleState.currentRound <= 0;
@@ -107,6 +109,7 @@
 
   function tokenMatch(a, b){
     if(!a || !b) return false;
+    if(a.id && a.id === b.id) return true; // its picture's address can change once it's saved
     if(a.type === 'image' && b.type === 'image') return a.src === b.src;
     if(a.type === 'name' && b.type === 'name') return a.name === b.name;
     return false;
@@ -114,19 +117,21 @@
 
   // Everyone in the list competes — people already ranked in tiers as well as
   // those still in Image Storage (quadrant pins are copies, so skip those).
+  var _imagesPending = false; // some pictures weren't back from storage at the last count
   function getBattleTokens(){
     var tokens = [];
+    _imagesPending = false;
     var els = document.querySelectorAll('#tray .token, #tierBoard .tier-drop .token');
     for(var i=0;i<els.length;i++){
       var t = els[i];
       var img = t.querySelector('img');
       var lbl = t.querySelector('.label');
       if(img){
-        if(!img.src) continue; // still loading from storage
-        tokens.push({ type:'image', src:img.src, alt:img.alt||'', bg:'', crop: t.dataset.crop || '' });
+        if(!img.src){ _imagesPending = true; continue; } // still loading from storage
+        tokens.push({ id:t.id, type:'image', src:img.src, alt:img.alt||'', bg:'', crop: t.dataset.crop || '' });
       } else if(lbl){
         var bg = t.style.background || t.style.backgroundColor || '#888';
-        tokens.push({ type:'name', name:lbl.textContent, bg:bg, textColor:lbl.style.color||'#fff' });
+        tokens.push({ id:t.id, type:'name', name:lbl.textContent, bg:bg, textColor:lbl.style.color||'#fff' });
       }
     }
     return tokens;
@@ -191,10 +196,28 @@
         lbl.style.fontSize = sz + 'px';
         if(lbl.scrollWidth <= cw) break;
       }
+      // Too long for one line even at the smallest size: wrap, don't cut it off
+      if(sz < min) window.applyNameFit(lbl, window.fitName(text, cw, max, min));
       // Restore absolute positioning
       lbl.style.width = '';
       lbl.style.position = '';
     });
+  }
+
+  /* Bracket circles keep their stylesheet size; only names too wide for the
+     circle are shrunk (or wrapped) so they aren't cut off at both ends. */
+  function fitBracketLabels(root, exportSize){
+    var labels = root.querySelectorAll('.bracket-circle .battle-label');
+    for(var i = 0; i < labels.length; i++){
+      var lbl = labels[i];
+      lbl.style.fontSize = exportSize ? exportSize.px + 'px' : '';
+      lbl.style.whiteSpace = lbl.style.overflowWrap = '';
+      var maxW = exportSize ? exportSize.width : lbl.clientWidth - 12; // 6px padding each side
+      if(maxW <= 0) continue; // not on screen
+      var px = exportSize ? exportSize.px : parseFloat(getComputedStyle(lbl).fontSize);
+      if(measureTokenText(lbl.textContent, '900', px) <= maxW) continue;
+      window.applyNameFit(lbl, window.fitName(lbl.textContent, maxW, Math.floor(px), 10));
+    }
   }
 
   /* ---------- Battle Board DOM ---------- */
@@ -276,25 +299,44 @@
         battleState.tokenPool = battleState.tokenPool.concat(more);
       }
       var t = battleState.tokenPool[battleState.poolIndex++];
+      if(!document.getElementById(t.id)) continue; // deleted since the pool was drawn
       if(!tokenMatch(t, exclude)) return t;
     }
     return null;
   }
 
   /* ---------- Start / Reset ---------- */
-  function startBattle(){
+  function showNotEnough(){
+    battleState = null;
+    document.getElementById('battleResults').classList.add('hidden');
+    setEmptyState(true);
+    if(typeof live === 'function') live('Add at least 2 people to start a matchup.');
+    updateBattleUndoBtn();
+  }
+
+  /* Saved pictures arrive a moment after the page does. If the matchup had to be
+     drawn without them, draw it again once they're in — unless picks were made. */
+  var _redrawQueued = false;
+  function redrawWhenImagesArrive(){
+    if(!_imagesPending || _redrawQueued || typeof window.whenImagesRestored !== 'function') return;
+    _redrawQueued = window.whenImagesRestored(function(){
+      _redrawQueued = false;
+      if(battleState && battleState.currentRound > 0) return;
+      var category = battleState && battleState.category;
+      battleState = null;
+      if(inBattleMode()) startBattle(category);
+    });
+  }
+
+  function startBattle(category){
     var tokens = getBattleTokens();
-    if(tokens.length < 2){
-      setEmptyState(true);
-      if(typeof live === 'function') live('Add at least 2 people to start a matchup.');
-      updateBattleUndoBtn();
-      return;
-    }
+    redrawWhenImagesArrive();
+    if(tokens.length < 2){ showNotEnough(); return; }
     setEmptyState(false);
     battleState = {
       tokenPool: shuffle(tokens),
       poolIndex: 1,
-      category: pickCategory(),
+      category: category || pickCategory(),
       rounds: [],
       currentRound: 0,
       left: null,
@@ -303,7 +345,7 @@
     };
     battleState.left = battleState.tokenPool[0];
     battleState.right = drawOpponent(battleState.left);
-    if(!battleState.right){ setEmptyState(true); return; }
+    if(!battleState.right){ showNotEnough(); return; } // everyone has the same name
 
     showMatchup();
     document.getElementById('battleResults').classList.add('hidden');
@@ -342,14 +384,8 @@
       var tokens = getBattleTokens();
       if(tokens.length < 2){ startBattle(); return; }
       var snap = hasProgress ? snapshotState() : null;
-      battleState.tokenPool = shuffle(tokens);
-      battleState.poolIndex = 1;
-      battleState.rounds = [];
-      battleState.currentRound = 0;
-      battleState.left = battleState.tokenPool[0];
-      battleState.right = drawOpponent(battleState.left);
-      battleState.winner = null;
-      renderState();
+      startBattle(battleState.category);
+      if(!battleState) return;
       if(typeof live === 'function') live('Bracket restarted — ' + battleState.category);
       if(snap && typeof window.showSaveToast === 'function'){
         window.showSaveToast('Bracket restarted', false, { label:'Undo', onClick:function(){ battleState = snap; renderState(); } });
@@ -529,10 +565,10 @@
     }
     resultsEl.appendChild(grid);
 
-    // Bracket circle labels use CSS-only sizing (clamp + word-break)
-    // Also fit champion label if text-only
+    // Fit the champion's name if text-only, then any long bracket names
     var champLabel = resultsEl.querySelector('.champion-circle .battle-label');
     if(champLabel) fitBattleLabel(champLabel, champLabel.parentElement);
+    fitBracketLabels(resultsEl);
 
     if(typeof live === 'function') live(tokenLabel(w) + ' is the Ultimate Champion!');
   }
@@ -580,6 +616,7 @@
 
       var clone = resultsEl.cloneNode(true);
       clone.removeAttribute('id');
+      clone.classList.add('export-root');
       clone.classList.remove('hidden');
       clone.style.width = '800px';
       clone.style.maxWidth = '800px';
@@ -594,7 +631,6 @@
         '.battle-champion{ box-shadow:none !important; }',
         '.bracket-round{ box-shadow:none !important; }',
         '.bracket-circle{ width:90px !important; height:90px !important; box-shadow:none !important; }',
-        '.bracket-circle .battle-label{ font-size:20px !important; }',
         '.bracket-token-name{ font-size:13px !important; }',
         '.champion-circle{ box-shadow:none !important; }',
         '.bracket-winner .bracket-circle{ box-shadow:none !important; }',
@@ -602,10 +638,13 @@
         '.battle-label, .champion-title{ font-family:"Montserrat",ui-sans-serif,system-ui,-apple-system,sans-serif !important; font-weight:900 !important; }',
         '.bracket-title, .bracket-round-num, .bracket-vs, .champion-subtitle{ font-family:"Montserrat",ui-sans-serif,system-ui,-apple-system,sans-serif !important; font-weight:900 !important; }'
       ];
+      exportCSS = [window.scopeExportCss(exportCSS.join('\n'))];
       if(typeof _bowlbyFontFaceCSS === 'string' && _bowlbyFontFaceCSS) exportCSS.unshift(_bowlbyFontFaceCSS);
       if(typeof _montserratFontFaceCSS === 'string' && _montserratFontFaceCSS) exportCSS.unshift(_montserratFontFaceCSS);
       style.textContent = exportCSS.join('\n');
       clone.prepend(style);
+      // 90px circles: 2px borders and 6px of padding leave 74px for the name
+      fitBracketLabels(clone, { px:20, width:74 });
 
       cloneWrap.appendChild(clone);
       document.body.appendChild(cloneWrap);
@@ -660,6 +699,11 @@
         startBattle();
       });
     }
+
+    // Circles change size with the window — keep long names fitting
+    window.addEventListener('resize', debounce(function(){
+      if(inBattleMode() && battleState && battleState.winner) fitBracketLabels(document.getElementById('battleResults'));
+    }, 150));
   }
 
   function showBattleMode(){
@@ -696,7 +740,7 @@
   window.battleUndo = battleUndo;
   window.startBattle = startBattle;
   window.restartBattle = restartBattle;
-  window.isBattleMode = function(){ return document.body.classList.contains('battle-mode'); };
+  window.isBattleMode = inBattleMode;
   window.battleState = function(){ return battleState; };
   window.saveBracket = saveBracket;
 

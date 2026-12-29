@@ -6,7 +6,7 @@
    - Font files and the version-pinned CDN export library: cache-first
      (their URLs are immutable).
    - Everything else (image search APIs, pasted image URLs) is left alone. */
-var VERSION = 'fireside-v2';
+var VERSION = 'fireside-v3';
 var SHELL = [
   './', 'index.html', 'manifest.webmanifest',
   'style.css', 'quadrant.css', 'image-search.css', 'battles.css',
@@ -62,7 +62,8 @@ function cacheFirst(req){
 function staleWhileRevalidate(req){
   return caches.match(req).then(function(hit){
     var net = fetch(req).then(function(res){
-      if (res && res.ok) { var copy = res.clone(); caches.open(VERSION).then(function(c){ c.put(req, copy); }); }
+      // The stylesheet link is a no-CORS request, so its response is opaque
+      if (res && (res.ok || res.type === 'opaque')) { var copy = res.clone(); caches.open(VERSION).then(function(c){ c.put(req, copy); }); }
       return res;
     }).catch(function(){ return hit; });
     return hit || net;

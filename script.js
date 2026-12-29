@@ -43,6 +43,39 @@ function tokenName(el){
   if (img && img.alt) return img.alt;
   return img ? 'image' : 'item';
 }
+// True while any dialog / picker covers the page — global shortcuts must not
+// act on the board behind it.
+function modalOpen(){
+  return !!$('.confirm-overlay, .prompt-list-overlay, .img-search-overlay:not(.hidden), #radialPicker:not(.hidden)');
+}
+// Keep Tab inside a modal dialog
+function trapTab(root, e){
+  if (e.key !== 'Tab') return;
+  var f = $$('button:not([disabled]),input,[tabindex]:not([tabindex="-1"])', root).filter(function(el){ return el.offsetParent !== null; });
+  if (!f.length) return;
+  var a = document.activeElement, first = f[0], last = f[f.length-1];
+  if (!root.contains(a) || (!e.shiftKey && a === last)){ e.preventDefault(); first.focus(); }
+  else if (e.shiftKey && a === first){ e.preventDefault(); last.focus(); }
+}
+// Closing an overlay on pointerdown uncovers whatever is underneath before the
+// tap's click arrives — eat that one click so it can't press something there.
+function swallowNextClick(){
+  var t = null;
+  function off(){
+    clearTimeout(t);
+    document.removeEventListener('click', eat, true);
+    document.removeEventListener('pointerdown', off, true);
+    document.removeEventListener('pointerup', soon, true);
+    document.removeEventListener('pointercancel', soon, true);
+  }
+  function eat(ev){ ev.stopPropagation(); ev.preventDefault(); off(); }
+  function soon(){ clearTimeout(t); t = setTimeout(off, 350); }
+  document.addEventListener('click', eat, true);
+  document.addEventListener('pointerup', soon, true);
+  document.addEventListener('pointercancel', soon, true);
+  // Registered a tick later so the press that got us here doesn't cancel it
+  setTimeout(function(){ document.addEventListener('pointerdown', off, true); }, 0);
+}
 // Insert pasted content as plain text only (no markup, images or line
 // breaks) — shared by every contenteditable label in the app.
 function pastePlainText(e){
@@ -223,7 +256,7 @@ function buildRowDom(){
   colorInput.setAttribute('tabindex','-1'); colorInput.setAttribute('aria-hidden','true');
   colorBtn.appendChild(colorInput);
 
-  var del=document.createElement('button'); del.className='row-del'; del.type='button';
+  var del=document.createElement('button'); del.className='row-del'; del.type='button'; del.setAttribute('aria-label','Delete tier');
   del.innerHTML='<svg viewBox="0 0 24 24"><path d="M6 6 L18 18 M18 6 L6 18" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/></svg>';
 
   var chipArea = document.createElement('div');
@@ -342,7 +375,7 @@ function labelFitsAt(text, px, w, h) {
    uniform sizing so that longer/custom text looks consistent without
    dragging single-letter defaults down. */
 function uniformizeTierLabels(){
-  var chips = $$('#tierBoard .label-chip');
+  var chips = $$('.label-chip', board); // not the copy an export may be drawing
   if (!chips.length) return;
   // Skip image-based labels
   var textChips = chips.filter(function(c){ return !c.classList.contains('has-crest'); });
@@ -542,6 +575,11 @@ var _bowlbyReady = false;
    re-fit every tier label so sizes are accurate. */
 if (document.fonts && document.fonts.ready) {
   document.fonts.ready.then(function(){ _bowlbyReady = true; clearMeasureCache(); uniformizeTierLabels(); refitAllLabels(); });
+  // Fonts arrive one by one, and "ready" can fire before the last of them —
+  // names measured in between would keep the wrong size.
+  if (document.fonts.addEventListener) {
+    document.fonts.addEventListener('loadingdone', debounce(function(){ clearMeasureCache(); refitAllLabels(); }, 30));
+  }
 } else { _bowlbyReady = true; } // fallback for very old browsers
 
 /* Pre-fetch Bowlby One & Montserrat as base64 so html-to-image can embed them in SVG exports.
@@ -550,18 +588,19 @@ if (document.fonts && document.fonts.ready) {
    so that basic Latin characters render correctly in screenshots. */
 var _bowlbyFontFaceCSS = '';
 var _montserratFontFaceCSS = '';
-function _preloadGoogleFont(url, familyName, weight, cb){
+function _preloadGoogleFont(url, cb, fail){
+  function ok(r){ if (!r.ok) throw new Error('http ' + r.status); return r; }
   fetch(url)
-    .then(function(r){ return r.text(); })
+    .then(function(r){ return ok(r).text(); })
     .then(function(css){
       // Collect every woff2 URL in the stylesheet (one per unicode-range block)
       var re = /url\((https:\/\/fonts\.gstatic\.com[^)]+\.woff2)\)/g;
       var urls = []; var m;
       while ((m = re.exec(css)) !== null) urls.push(m[1]);
-      if (!urls.length) return;
+      if (!urls.length) throw new Error('no fonts');
       // Fetch each font subset and convert to base64, then replace URLs in the original CSS
       return Promise.all(urls.map(function(fontUrl){
-        return fetch(fontUrl).then(function(r){ return r.blob(); }).then(function(blob){
+        return fetch(fontUrl).then(function(r){ return ok(r).blob(); }).then(function(blob){
           return new Promise(function(resolve){
             var reader = new FileReader();
             reader.onloadend = function(){ resolve({ url: fontUrl, dataUrl: reader.result }); };
@@ -575,12 +614,13 @@ function _preloadGoogleFont(url, familyName, weight, cb){
         });
         cb(embeddedCSS);
       });
-    }).catch(function(){}); // silent fail — export will use fallback font
+    }).catch(fail); // export falls back to a system font
 }
 /* Fonts are only needed for PNG export — fetch them lazily on the first Save
    instead of downloading + base64-encoding every subset on every page load.
    Resolves after both fonts load, or after a 5s timeout so a slow/offline
-   font CDN can never wedge the Save button (export falls back gracefully). */
+   font CDN can never wedge the Save button (export falls back gracefully).
+   If a font is missing, the next Save tries again. */
 var _exportFontsPromise = null;
 function ensureExportFonts(){
   if (_exportFontsPromise) return _exportFontsPromise;
@@ -588,14 +628,16 @@ function ensureExportFonts(){
     return new Promise(function(resolve){
       var settled = false;
       function finish(){ if(!settled){ settled = true; resolve(); } }
-      _preloadGoogleFont(url, '', '', function(css){ assign(css); finish(); });
+      _preloadGoogleFont(url, function(css){ assign(css); finish(); }, finish);
       setTimeout(finish, 5000);
     });
   }
   _exportFontsPromise = Promise.all([
     loadOne('https://fonts.googleapis.com/css2?family=Bowlby+One&display=swap', function(css){ _bowlbyFontFaceCSS = css; }),
     loadOne('https://fonts.googleapis.com/css2?family=Montserrat:wght@900&display=swap', function(css){ _montserratFontFaceCSS = css; })
-  ]);
+  ]).then(function(){
+    if (!_bowlbyFontFaceCSS || !_montserratFontFaceCSS) _exportFontsPromise = null;
+  });
   return _exportFontsPromise;
 }
 window.ensureExportFonts = ensureExportFonts;
@@ -649,6 +691,15 @@ function exportPixelRatio(node){
   var r = Math.min(2, Math.sqrt(MAX_EXPORT_PIXELS / (w * h)));
   return Math.max(0.5, Math.floor(r * 100) / 100);
 }
+/* The export's <style> has to sit in the live document next to the clone, so
+   every rule is limited to the clone (.export-root) — otherwise the visible page
+   takes on the export layout (hidden toggles, desktop sizes) while saving. */
+function scopeExportCss(css){
+  return css.replace(/(^|\})([^{}]+)\{/g, function(_, end, sel){
+    return end + '\n' + sel.split(',').map(function(s){ return '.export-root ' + s.trim(); }).join(', ') + '{';
+  });
+}
+window.scopeExportCss = scopeExportCss;
 function canvasToBlob(canvas){
   return new Promise(function(resolve, reject){
     if (canvas.toBlob) canvas.toBlob(function(b){ b ? resolve(b) : reject(new Error('blob')); }, 'image/png');
@@ -693,8 +744,12 @@ function showExportSheet(blob, filename){
     '<div class="export-actions"></div>';
   $('img', card).src = url;
   var actions = $('.export-actions', card);
-  function close(){ overlay.remove(); document.removeEventListener('keydown', onKey); setTimeout(function(){ URL.revokeObjectURL(url); }, 1000); }
-  function onKey(e){ if (e.key === 'Escape') close(); }
+  var lastFocus = document.activeElement;
+  function close(){
+    overlay.remove(); document.removeEventListener('keydown', onKey); setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
+    if (lastFocus && lastFocus.focus){ try { lastFocus.focus({ preventScroll: true }); } catch(e){} }
+  }
+  function onKey(e){ if (e.key === 'Escape') close(); else trapTab(card, e); }
   function addBtn(label, cls, fn){
     var b = document.createElement('button'); b.type = 'button'; b.className = 'btn ' + cls; b.textContent = label;
     on(b, 'click', fn); actions.appendChild(b); return b;
@@ -742,6 +797,13 @@ function endSaveBusy(){
   if (btn){ btn.removeAttribute('data-state'); btn.disabled = false; }
   if (lbl && _saveBtnLabel) lbl.textContent = _saveBtnLabel;
 }
+/* The Save button's label follows the chart mode; if the mode changes while an
+   export is running, remember the new label instead of clobbering "Saving…". */
+window.setSaveLabel = function(text){
+  var lbl = $('#saveBtn span:not(.ico)');
+  if (_saveBusy) _saveBtnLabel = text;
+  else if (lbl) lbl.textContent = text;
+};
 /* Run one export: `build()` (called once fonts + library are ready) returns
    {node, wrap, filename, backgroundColor, width} for an offscreen clone. */
 function runExport(build){
@@ -793,6 +855,33 @@ function measureTokenText(text, fontWeight, px){
 }
 
 /* ---------- Live label fitter (UI) ---------- */
+/* Largest size at which a name fits on one line. A name too long for one line
+   even at the smallest size wraps instead of being cut off at both ends. */
+function fitName(text, maxW, maxPx, minPx){
+  var px;
+  for (px = maxPx; px >= minPx; px--) {
+    if (measureTokenText(text, '900', px) <= maxW) return { px: px, wrap: false };
+  }
+  var words = text.trim().split(/\s+/);
+  for (px = Math.min(maxPx, minPx + 3); px > minPx; px--) {
+    var lines = 1, w = 0, space = measureTokenText(' ', '900', px), ok = true;
+    for (var i = 0; i < words.length && ok; i++) {
+      var ww = measureTokenText(words[i], '900', px);
+      if (ww > maxW) ok = false;
+      else if (w && w + space + ww > maxW) { lines++; w = ww; }
+      else w += (w ? space : 0) + ww;
+    }
+    if (ok && lines * px * 1.1 <= maxW * 0.7) break;
+  }
+  return { px: px, wrap: true };
+}
+function applyNameFit(lbl, fit){
+  lbl.style.fontSize = fit.px + 'px';
+  lbl.style.whiteSpace = fit.wrap ? 'normal' : 'nowrap';
+  lbl.style.overflowWrap = fit.wrap ? 'anywhere' : '';
+}
+window.fitName = fitName;
+window.applyNameFit = applyNameFit;
 function fitLiveLabel(lbl){
   if (!lbl) return;
   var token = lbl.parentElement;
@@ -806,16 +895,11 @@ function fitLiveLabel(lbl){
   var text = lbl.textContent;
 
   var maxPx = small ? Math.round(D * 0.27) : 22, minPx = small ? 8 : 11;
-  var px = maxPx;
-  for (; px > minPx; px--) {
-    if (measureTokenText(text, '900', px) <= maxW) break;
-  }
+  applyNameFit(lbl, fitName(text, maxW, maxPx, minPx));
 
   var s = lbl.style;
   s.fontFamily = "'Montserrat',ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
   s.fontWeight = '900';
-  s.fontSize = px + 'px';
-  s.whiteSpace = 'nowrap';
   s.lineHeight = '1.1';
   s.display = 'flex';
   s.alignItems = 'center';
@@ -829,7 +913,7 @@ function fitLiveLabel(lbl){
 function refitAllLabels(){
   $$('.token .label').forEach(function(lbl){
     // Skip quadrant tokens — they use refitQToken with a smaller max size
-    if(lbl.closest('.q-zone')) return;
+    if(lbl.closest('.q-zone') || lbl.closest('.export-root')) return;
     fitLiveLabel(lbl);
   });
   uniformizeTierLabels();
@@ -904,7 +988,8 @@ function buildTokenBase(isCustom){
       closeRadial();
     }
   });
-  on(el,'keydown',function(e){ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); el.click(); } });
+  // Only for the token itself — Enter/Space on its delete/adjust buttons is theirs
+  on(el,'keydown',function(e){ if(e.target!==el) return; if(e.key==='Enter'||e.key===' '){ e.preventDefault(); el.click(); } });
   return el;
 }
 function buildNameToken(name, bgColor, isCustom, textColor){
@@ -1038,7 +1123,7 @@ function openCropEditor(tok){
     document.removeEventListener('keydown', onKey);
     if (lastFocus && lastFocus.focus) { try { lastFocus.focus({preventScroll:true}); } catch(_){} }
   }
-  function onKey(e){ if (e.key === 'Escape') close(); }
+  function onKey(e){ if (e.key === 'Escape') close(); else trapTab(overlay, e); }
   document.addEventListener('keydown', onKey);
   on(overlay, 'click', function(e){ if (e.target === overlay) close(); });
   on($('.confirm-cancel', overlay), 'click', close);
@@ -1099,7 +1184,13 @@ function buildRemoteImageToken(url, alt, opts){
   inlineImageSrc(url, function(finalSrc){
     tok.classList.remove('img-pending');
     var img = tok.querySelector('img');
-    if (img && finalSrc && finalSrc !== img.src) img.src = finalSrc;
+    if (img && finalSrc && finalSrc !== img.src) {
+      var oldSrc = img.src;
+      img.src = finalSrc;
+      window.ensureImageKey(tok);
+      // Already pinned on the quadrant chart? Point the pin at the saved copy.
+      if (typeof window.qImageInlined === 'function') window.qImageInlined(tok, oldSrc);
+    }
     scheduleSave();
   }, opts);
   return tok;
@@ -1142,12 +1233,7 @@ function applyUndo(last){
     var titleEl = $('.board-title');
     if (titleEl){
       titleEl.textContent = last.oldTitle || '';
-      if (titleEl.textContent.trim()){ _promptUserSet = true; hidePromptStack(); }
-      else {
-        _promptUserSet = false;
-        // Only the tier list shows the prompt stack
-        if (typeof window.currentChartMode !== 'function' || window.currentChartMode() === 'tier') showPromptStack();
-      }
+      syncPromptStack();
     }
     uniformizeTierLabels(); refreshRadialOptions(); scheduleSave();
     live('Restored previous tiers');
@@ -1186,8 +1272,19 @@ function applyUndo(last){
     live('Removed pin from quadrant chart');
     return true;
   }
+  // Title-only prompt
+  if (last.type === 'title') {
+    var tEl = $('.board-title');
+    if (tEl) tEl.textContent = last.oldTitle || '';
+    syncPromptStack(); scheduleSave();
+    live('Restored previous title');
+    return true;
+  }
   // Deletion — re-insert the removed element
   if (last.type === 'delete') {
+    // A quadrant pin can only come back while its chart is on screen
+    if (last.element.classList.contains('q-pin') &&
+        !(typeof window.currentChartMode === 'function' && window.currentChartMode() === 'quadrant')) return false;
     var parent = document.getElementById(last.parentId);
     if (!parent) return false;
     var before = last.beforeId ? document.getElementById(last.beforeId) : null;
@@ -1216,6 +1313,9 @@ function applyUndo(last){
   if (last.isQuadrant){
     if (typeof window.bringQTokenToFront === 'function') window.bringQTokenToFront(item);
     if (typeof window.scheduleQuadrantSave === 'function') window.scheduleQuadrantSave();
+  } else {
+    // The board's autosave observer is paused outside tier mode
+    scheduleSave();
   }
   live('Moved "'+tokenName(item)+'" back');
   return true;
@@ -1228,17 +1328,26 @@ function undoLast(){
 }
 
 /* ---------- Insert helper (drop between tokens) ---------- */
+/* Returns the token to insert before (null = at the end). Picks the closest
+   token on the line under the pointer, then goes before or after it depending
+   on which half the pointer is over — so every gap is reachable, including the
+   end of a wrapped line. */
 function insertBeforeForPoint(zone,x,y,except){
-  var tokens=[].slice.call(zone.querySelectorAll('.token')).filter(function(t){return t!==except;});
-  if(tokens.length===0) return null;
-  var centers=tokens.map(function(t){var r=t.getBoundingClientRect();return {t:t,cx:r.left+r.width/2,cy:r.top+r.height/2};});
-  var rightMost=centers.reduce(function(a,b){return (b.cx>a.cx)?b:a;});
-  var zr=zone.getBoundingClientRect();
-  if(x > rightMost.cx + 24) return null;
-  if(y > zr.bottom - 12) return null;
+  var spots=[];
+  $$('.token',zone).forEach(function(t){
+    if(t===except) return;
+    var r=t.getBoundingClientRect(); if(!r.width) return; // hidden (placed on the chart)
+    spots.push({t:t,cx:r.left+r.width/2,cy:r.top+r.height/2,h:r.height});
+  });
+  if(!spots.length) return null;
+  var last=spots[spots.length-1];
+  if(y > last.cy + last.h/2 + 6) return null; // below the last line
+  var line=spots.filter(function(s){ return Math.abs(s.cy-y) <= s.h/2 + 6; });
   var best=null,bestD=Infinity;
-  centers.forEach(function(c){var dx=c.cx-x,dy=c.cy-y;var d=dx*dx+dy*dy;if(d<bestD){bestD=d;best=c.t;}});
-  return best;
+  (line.length?line:spots).forEach(function(s){var dx=s.cx-x,dy=s.cy-y;var d=dx*dx+dy*dy;if(d<bestD){bestD=d;best=s;}});
+  if(x <= best.cx) return best.t;
+  var next=spots[spots.indexOf(best)+1];
+  return next ? next.t : null;
 }
 
 /* ---------- Click-to-place (tray & rows) ---------- */
@@ -1298,6 +1407,14 @@ function autoScrollForDrag(clientY, edge){
 // auto-scrolling once the finger has actually moved after lifting.
 var _touchAutoScrollEdge = 56;
 
+/* Record a finished token drop. Reordering inside one zone is undoable too;
+   dropping a token back exactly where it was is not a step. */
+function recordTokenDrop(node, originParent, originNext, fromId, toId, originBeforeId){
+  if (node.parentElement === originParent && node.nextElementSibling === originNext) return;
+  recordPlacement(node.id, fromId, toId, originBeforeId, fromId === toId ? {isReorder:true} : null);
+  scheduleSave(); // the autosave observer is paused outside tier mode
+}
+
 /* ---------- Pointer drag (desktop / large screens) ---------- */
 function enablePointerDrag(node){
   var ghost=null, originParent=null, originNext=null, currentZone=null;
@@ -1333,6 +1450,7 @@ function enablePointerDrag(node){
     }
 
     function move(ev){
+      if(ev.pointerId!==e.pointerId) return;
       x=ev.clientX; y=ev.clientY;
       if(!started && Math.hypot(x - e.clientX, y - e.clientY) > 4) startDrag();
     }
@@ -1343,7 +1461,8 @@ function enablePointerDrag(node){
       document.removeEventListener('pointercancel', cancel, false);
     }
     // The system took the pointer away mid-drag — drop the ghost, never move
-    function cancel(){
+    function cancel(ev){
+      if(ev.pointerId!==e.pointerId) return;
       detach();
       if (!started) return;
       cancelAnimationFrame(raf);
@@ -1354,7 +1473,8 @@ function enablePointerDrag(node){
       if (currentZone) currentZone.classList.remove('drag-over');
       currentZone = null;
     }
-    function up(){
+    function up(ev){
+      if(ev.pointerId!==e.pointerId) return;
       detach();
       if (!started) return; // plain click — let the click event handle selection
       // The click that follows a real drag must not toggle selection
@@ -1420,7 +1540,7 @@ function enablePointerDrag(node){
           node.style.left = '';
           node.style.top = '';
         }
-        if(!isQZone) recordPlacement(node.id, fromId, toId, originBeforeId);
+        if(!isQZone) recordTokenDrop(node, originParent, originNext, fromId, toId, originBeforeId);
         node.classList.add('animate-drop'); setTimeout(function(){ node.classList.remove('animate-drop'); },180);
         var rr = zone.closest ? zone.closest('.tier-row') : null;
         live('Moved "'+tokenName(node)+'" to '+ (rr?rowLabel(rr): isQZone?'quadrant chart':'Image Storage') );
@@ -1530,7 +1650,7 @@ function enableMouseTouchDragFallback(node){
         node.style.left = '';
         node.style.top = '';
       }
-      if(!isQZone) recordPlacement(node.id, fromId, toId, originBeforeId);
+      if(!isQZone) recordTokenDrop(node, originParent, originNext, fromId, toId, originBeforeId);
       node.classList.add('animate-drop'); setTimeout(function(){ node.classList.remove('animate-drop'); },180);
       var rr = zone.closest ? zone.closest('.tier-row') : null;
       live('Moved "'+tokenName(node)+'" to '+ (rr?rowLabel(rr): isQZone?'quadrant chart':'Image Storage') );
@@ -1748,7 +1868,11 @@ function enableRowReorder(labelArea, row){
   on(labelArea,'touchend', disarm);
   on(labelArea,'touchcancel', disarm);
 
-  on(row,'dragstart', function(){
+  on(row,'dragstart', function(e){
+    // Dragging selected text out of the tier name bubbles here too
+    if (e.target !== row) return;
+    // Firefox only starts a drag that carries data
+    try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('application/x-tier-row', '1'); } catch(_){}
     document.body.classList.add('dragging-item');
     _rowPlaceholder = document.createElement('div');
     _rowPlaceholder.className='tier-row';
@@ -1758,7 +1882,8 @@ function enableRowReorder(labelArea, row){
     board.insertBefore(_rowPlaceholder, row.nextSibling);
     setTimeout(function(){ row.style.display='none'; },0);
   });
-  on(row,'dragend', function(){
+  on(row,'dragend', function(e){
+    if (e.target !== row) return;
     row.style.display='';
     if (_rowPlaceholder && _rowPlaceholder.parentNode){ board.insertBefore(row, _rowPlaceholder); _rowPlaceholder.parentNode.removeChild(_rowPlaceholder); }
     row.removeAttribute('draggable'); _rowPlaceholder=null;
@@ -1825,6 +1950,7 @@ function enableRowReorder(labelArea, row){
         if (Math.abs(lastY - startY) > 10) autoScrollForDrag(lastY, _touchAutoScrollEdge);
       }
       function move(ev){
+        if (ev.pointerId !== pid) return;
         lastY = ev.clientY;
         if (!armed){
           // Finger wandered before the long-press fired — treat as scroll/tap
@@ -1839,7 +1965,8 @@ function enableRowReorder(labelArea, row){
         });
         vib(4);
       }
-      function upOrCancel(){
+      function upOrCancel(ev){
+        if (ev.pointerId !== pid) return;
         clearTimeout(timer);
         cleanup(armed);
       }
@@ -1873,7 +2000,11 @@ var _radialGeo = [];
 var _savedScrollY = null;
 var _radialLastFocus = null;
 
-function rowCount(){ return $$('.tier-row').length; }
+// The live board's tiers only — an export in progress puts a second copy of the
+// board in the page, and a tier being dragged leaves a placeholder row.
+function boardRows(){ return $$('.tier-row', board).filter(function(r){ return !!r.querySelector('.tier-drop'); }); }
+function rowCount(){ return boardRows().length; }
+function radialIsOpen(){ return !!radial && !radial.classList.contains('hidden'); }
 function refreshRadialOptions(){
   if (!isSmall() || !radial || !radialForToken) return;
   openRadial(radialForToken);
@@ -1923,6 +2054,12 @@ function addRadialAction(label, cls, delayIdx, onClick){
 
 function openRadial(token){
   if(!radial||!isSmall()) return;
+  var rows = boardRows(), N = rows.length;
+  if (!N && !(token && token.dataset.custom === 'true')){
+    if (token) token.classList.remove('selected');
+    showSaveToast('Add a tier first', true);
+    return;
+  }
   // Remove existing backdrop handler to prevent listener leaks on re-open
   if(radial._backdropHandler){
     radial.removeEventListener('pointerdown', radial._backdropHandler);
@@ -1935,8 +2072,6 @@ function openRadial(token){
   // Save scroll position to prevent drift
   if (_savedScrollY === null) _savedScrollY = window.pageYOffset;
 
-  var rows = $$('.tier-row');
-  var N = rows.length; if (!N) return;
   var currentRow = token && token.closest ? token.closest('.tier-row') : null;
 
   _radialGeo = [];
@@ -2014,6 +2149,7 @@ function openRadial(token){
 
   function backdrop(ev){
     if(ev.target.closest('.radial-option') || ev.target.closest('.radial-close') || ev.target.closest('.radial-options')) return;
+    swallowNextClick();
     var x = (ev.touches && ev.touches[0] ? ev.touches[0].clientX : ev.clientX);
     var y = (ev.touches && ev.touches[0] ? ev.touches[0].clientY : ev.clientY);
     var prevPE = radial.style.pointerEvents; radial.style.pointerEvents = 'none';
@@ -2077,6 +2213,8 @@ function selectRadialTarget(row){
 }
 function closeRadial(){
   if(!radial) return;
+  // Closing cancels the pick — a leftover selection would swallow the next tap
+  $$('.token.selected').forEach(function(t){ t.classList.remove('selected'); });
   if(radial._backdropHandler){ radial.removeEventListener('pointerdown', radial._backdropHandler); delete radial._backdropHandler; }
   radial.classList.add('hidden');
   radial.classList.remove('visible', 'show');
@@ -2097,11 +2235,17 @@ function closeRadial(){
   }
   // Return focus to the element that opened the picker
   if (_radialLastFocus && typeof _radialLastFocus.focus === 'function'){
-    try { _radialLastFocus.focus(); } catch(e){}
+    try { _radialLastFocus.focus({preventScroll:true}); } catch(e){}
   }
   _radialLastFocus = null;
 }
-on(window, 'resize', refreshRadialOptions);
+on(window, 'resize', function(){
+  // Rotated to a wide layout: the picker is phone-only, so close it (and
+  // release the scroll lock) instead of leaving the page stuck behind it.
+  if (radialIsOpen() && !isSmall()) closeRadial();
+  else refreshRadialOptions();
+});
+on(document, 'keydown', function(e){ if (e.key === 'Escape' && radialIsOpen()) closeRadial(); });
 
 /* ---------- Custom confirm modal ---------- */
 /* okLabel names the destructive action ("Clear", "Use Prompt", ...) */
@@ -2110,6 +2254,8 @@ function showConfirm(title, msg, onConfirm, okLabel){
   overlay.className = 'confirm-overlay';
   var card = document.createElement('div');
   card.className = 'confirm-card';
+  card.setAttribute('role', 'alertdialog'); card.setAttribute('aria-modal', 'true'); card.setAttribute('aria-label', title);
+  var lastFocus = document.activeElement;
 
   var h = document.createElement('h3');
   h.className = 'confirm-title';
@@ -2142,8 +2288,11 @@ function showConfirm(title, msg, onConfirm, okLabel){
 
   // Always detach the Escape listener on close — no matter how the modal was
   // dismissed — so repeated confirms don't pile up document-level handlers.
-  function close(){ overlay.remove(); document.removeEventListener('keydown', onKey); }
-  function onKey(e){ if(e.key==='Escape') close(); }
+  function close(){
+    overlay.remove(); document.removeEventListener('keydown', onKey);
+    if (lastFocus && document.contains(lastFocus) && lastFocus.focus){ try { lastFocus.focus({preventScroll:true}); } catch(e){} }
+  }
+  function onKey(e){ if(e.key==='Escape') close(); else trapTab(card, e); }
   on(cancelBtn, 'click', close);
   on(overlay, 'click', function(e){ if(e.target === overlay) close(); });
   on(okBtn, 'click', function(){
@@ -2182,6 +2331,8 @@ on($('#trashClear'),'click', function(){
     } else {
       // Full clear: remove everything — but stash a one-shot backup first so
       // the post-reload toast can offer an Undo lifeline.
+      flushSave();          // the backup must include edits made just now
+      _saveFrozen = true;   // nothing may write the old board back before the reload
       try {
         localStorage.setItem('tm_clear_backup', JSON.stringify({
           board: localStorage.getItem(STORAGE_KEY),
@@ -2237,6 +2388,7 @@ on($('#saveBtn'),'click', function(){
 
     var clone = panel.cloneNode(true);
     clone.removeAttribute('id');
+    clone.classList.add('export-root');
     clone.style.width = '1200px';
     clone.style.maxWidth = '1200px';
     // Strip the panel's outer decoration — it's a page card effect, not part of the image.
@@ -2255,7 +2407,7 @@ on($('#saveBtn'),'click', function(){
     // Export styles: hide UI chrome, force desktop layout, use real flex centering
     // html-to-image uses the browser's SVG foreignObject renderer so all CSS works correctly
     var style = document.createElement('style');
-    style.textContent = [
+    style.textContent = scopeExportCss([
       '.row-del, .token-del, .token-crop, .color-pick-btn, .color-pick-input{ display:none !important; }',
       // Always render at desktop column widths regardless of device
       '.tier-row{ grid-template-columns:180px 1fr !important; gap:12px !important; }',
@@ -2268,7 +2420,7 @@ on($('#saveBtn'),'click', function(){
       '  display:flex !important; align-items:center !important; justify-content:center !important;',
       '  position:absolute !important; top:0 !important; left:0 !important;',
       '  width:99px !important; height:99px !important;',
-      '  text-align:center !important; font-weight:900 !important; white-space:nowrap !important;',
+      '  text-align:center !important; font-weight:900 !important;',
       '  padding:0 !important; margin:0 !important; box-sizing:border-box !important;',
       '}',
       // Tier label container — no shadow in a flat export image
@@ -2291,7 +2443,7 @@ on($('#saveBtn'),'click', function(){
       '.board-title-wrap{ display:block !important; text-align:center !important; margin-bottom:20px !important; }',
       '.board-title{ display:block !important; text-align:center !important; font-size:28px !important; white-space:normal !important; word-wrap:break-word !important; overflow-wrap:break-word !important; }',
       '.title-pen, .prompt-stack-wrap, .prompt-browse, .mode-toggle-wrap, #quadrantBoard, #battleBoard, .empty-hint{ display:none !important; }'
-    ].join('\n');
+    ].join('\n'));
     // Inject font @font-face CSS directly into the clone so the SVG renderer can resolve them
     if (_bowlbyFontFaceCSS) style.textContent = _bowlbyFontFaceCSS + '\n' + style.textContent;
     if (_montserratFontFaceCSS) style.textContent = _montserratFontFaceCSS + '\n' + style.textContent;
@@ -2321,15 +2473,12 @@ on($('#saveBtn'),'click', function(){
 
     // Size each label to fit on single line (canvas measurement for accuracy)
     $$('.token .label', clone).forEach(function(lbl){
-      var text = lbl.textContent;
-      var maxW = 89; // token width with small margin
-      var px = 22; // start at 22px for bold readable export
-      for (; px >= 10; px--) {
-        if (measureTokenText(text, '900', px) <= maxW) break;
-      }
+      // 89px = token width with a small margin; 22px keeps short names bold
+      var fit = fitName(lbl.textContent, 89, 22, 10);
+      applyNameFit(lbl, fit);
+      if (fit.wrap) lbl.style.setProperty('padding', '0 6px', 'important');
       lbl.style.fontFamily = "'Montserrat',ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
       lbl.style.fontWeight = '900';
-      lbl.style.fontSize = px + 'px';
     });
 
     return { node: clone, wrap: cloneWrap, width: 1200, filename: exportFilename('tier-list') };
@@ -2382,6 +2531,7 @@ window.showSaveToast = showSaveToast;
   // cleans them up.)
   _gcProtectedJson.push(String(bak.board || ''), String(bak.quadrant || ''));
   showSaveToast('Board cleared', false, {label:'Undo', onClick:function(){
+    _saveFrozen = true; // keep a pending autosave from overwriting what we restore
     if (bak.board != null) lsSet(STORAGE_KEY, bak.board);
     if (bak.quadrant != null) lsSet('tm_quadrant', bak.quadrant);
     if (bak.mode != null) lsSet('tm_mode', bak.mode);
@@ -2398,6 +2548,9 @@ on(document,'click', function(e){
 on(document,'keydown',function(e){
   // Never hijack digits while the user is typing (title, tier names, inputs)
   if (isTypingTarget(e.target)) return;
+  // Ctrl/Cmd/Alt+digit belongs to the browser (switching tabs)
+  if (e.ctrlKey || e.metaKey || e.altKey || modalOpen()) return;
+  if (typeof window.isBattleMode === 'function' && window.isBattleMode()) return;
   var selected=$('.token.selected'); if(!selected) return;
   var n=parseInt(e.key,10); if(isNaN(n)||n<1) return;
 
@@ -2442,7 +2595,7 @@ on(document,'keydown',function(e){
 
   // Tier mode
   if(n<=rowCount()){
-    e.preventDefault(); var rows=$$('.tier-row'); var row=rows[n-1]; if(!row) return;
+    e.preventDefault(); var row=boardRows()[n-1]; if(!row) return;
     var zone=row.querySelector('.tier-drop'); var fromId2=ensureId(selected.parentElement,'zone');
     var origin2=selected.parentElement; ensureId(zone,'zone');
     var kbNext2=selected.nextElementSibling;
@@ -2463,6 +2616,7 @@ on(document,'keydown', function(e){
   if (mod && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
     if (typing) return; // don't override text-editor undo
     e.preventDefault();
+    if (modalOpen()) return;
     var undoBtn = $('#undoBtn');
     if (undoBtn && !undoBtn.disabled) undoBtn.click();
     return;
@@ -2470,12 +2624,13 @@ on(document,'keydown', function(e){
   // Save
   if (mod && (e.key === 's' || e.key === 'S')) {
     e.preventDefault();
+    if (modalOpen()) return;
     var saveBtn = $('#saveBtn');
     if (saveBtn && !saveBtn.disabled) saveBtn.click();
     return;
   }
   // ? opens help drawer
-  if (!mod && !typing && (e.key === '?' || (e.shiftKey && e.key === '/'))) {
+  if (!mod && !typing && !modalOpen() && (e.key === '?' || (e.shiftKey && e.key === '/'))) {
     e.preventDefault();
     var handle = $('#helpHandle');
     if (handle) handle.click();
@@ -2504,8 +2659,10 @@ function compressImage(file, maxSize, callback){
     canvas.height = Math.round(h * scale);
     var ctx = canvas.getContext('2d');
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    var isPng = file.type === 'image/png';
-    callback(canvas.toDataURL(isPng ? 'image/png' : 'image/jpeg', isPng ? undefined : 0.85));
+    // Photos stay small as JPEG; anything that can be see-through (PNG, WebP,
+    // GIF, SVG, AVIF) needs PNG or its transparent areas turn black.
+    var isPhoto = /^image\/(jpe?g|pjpeg|hei[cf])$/i.test(file.type);
+    callback(isPhoto ? canvas.toDataURL('image/jpeg', 0.85) : canvas.toDataURL('image/png'));
   };
   img.onerror = function(){ URL.revokeObjectURL(blobUrl); callback(null); };
   img.src = blobUrl;
@@ -2531,7 +2688,13 @@ var _imgKeySeq = 0;
 
 function idbOpen(){
   if (_idbPromise) return _idbPromise;
-  _idbPromise = new Promise(function(resolve, reject){
+  _idbPromise = new Promise(function(resolve, rejectRaw){
+    // Present but refused (some private modes): stop using it and save again,
+    // so images are stored inline instead of as references to nothing.
+    function reject(err){
+      if (_idbAvailable){ _idbAvailable = false; setTimeout(scheduleSave, 0); }
+      rejectRaw(err);
+    }
     if (!_idbAvailable){ reject(new Error('no-idb')); return; }
     var req;
     try { req = indexedDB.open(IDB_NAME, 1); } catch(e){ reject(e); return; }
@@ -2544,6 +2707,7 @@ function idbOpen(){
   });
   return _idbPromise;
 }
+window.idbUsable = function(){ return _idbAvailable; };
 function idbPut(key, value){
   return idbOpen().then(function(db){
     return new Promise(function(resolve, reject){
@@ -2611,10 +2775,13 @@ function serializeImageToken(tok, img){
       // Only (re)write bytes when we actually have them — a token whose image
       // is still loading back from IDB keeps src empty, but must NOT lose its
       // reference, so we always re-emit the idb ref and mark it referenced.
-      if (src && src.indexOf('data:') === 0) idbPut(key, src)['catch'](function(){});
+      if (src && src.indexOf('data:') === 0) idbPut(key, src)['catch'](function(){ if (_idbAvailable) storageFailed(); });
       _referencedImgKeys[key] = true;
       return { type:'image', src: IDB_REF_PREFIX + key, alt: img.alt, custom: true, crop: tok.dataset.crop || undefined };
     }
+  } else if (!src && tok.dataset.imgKey){
+    // Bytes couldn't be read back this time — keep the reference for next time
+    return { type:'image', src: IDB_REF_PREFIX + tok.dataset.imgKey, alt: img.alt, custom: true, crop: tok.dataset.crop || undefined };
   }
   return { type:'image', src: src, alt: img.alt, custom: true, crop: tok.dataset.crop || undefined };
 }
@@ -2652,7 +2819,8 @@ window.ensureImageKey = function(tok){
   var img = tok.querySelector('img');
   if (!img) return '';
   var src = img.src || '';
-  if (!_idbAvailable || src.indexOf('data:') !== 0) return tok.dataset.imgKey || '';
+  if (!_idbAvailable) return '';
+  if (src.indexOf('data:') !== 0) return tok.dataset.imgKey || '';
   var key = tok.dataset.imgKey;
   if (!key){ key = newImgKey(); tok.dataset.imgKey = key; idbPut(key, src)['catch'](function(){}); }
   return key;
@@ -2670,12 +2838,15 @@ function safeSetItem(key, value){
     localStorage.setItem(key, value);
     return true;
   } catch(e){
-    var now = Date.now();
-    if (now - _lastStorageToast > 10000 && typeof showSaveToast === 'function') {
-      _lastStorageToast = now;
-      showSaveToast("Couldn't save — storage may be full", true);
-    }
+    storageFailed();
     return false;
+  }
+}
+function storageFailed(){
+  var now = Date.now();
+  if (now - _lastStorageToast > 10000 && typeof showSaveToast === 'function') {
+    _lastStorageToast = now;
+    showSaveToast("Couldn't save — storage may be full", true);
   }
 }
 window.safeSetItem = safeSetItem;
@@ -2687,7 +2858,7 @@ function saveTierList(){
   var titleEl = $('.board-title');
   if (titleEl) data.title = titleEl.textContent || '';
   // Save rows
-  $$('.tier-row').forEach(function(row){
+  boardRows().forEach(function(row){
     var chip = row.querySelector('.label-chip');
     var drop = row.querySelector('.tier-drop');
     var rowData = {
@@ -2723,6 +2894,24 @@ function saveTierList(){
   gcImages();
 }
 
+// Saved images load back asynchronously. whenImagesRestored(cb) runs cb once
+// they're all in and returns true — or returns false if nothing is loading.
+var _imgRestores = 0, _imgRestoreCbs = [];
+function trackImageRestore(p){
+  _imgRestores++;
+  function done(){
+    if (--_imgRestores) return;
+    var cbs = _imgRestoreCbs; _imgRestoreCbs = [];
+    cbs.forEach(function(f){ f(); });
+  }
+  p.then(done, done);
+}
+window.whenImagesRestored = function(cb){
+  if (!_imgRestores) return false;
+  _imgRestoreCbs.push(cb);
+  return true;
+};
+
 // Append a single saved token to a zone, skipping malformed entries.
 function restoreToken(zone, tokData){
   if (!tokData || typeof tokData !== 'object') return;
@@ -2738,9 +2927,9 @@ function restoreToken(zone, tokData){
       var el = buildImageToken('', tokData.alt);
       el.dataset.imgKey = key;
       var imgEl = el.querySelector('img');
-      idbGet(key).then(function(dataUrl){
+      trackImageRestore(idbGet(key).then(function(dataUrl){
         if (dataUrl && imgEl) imgEl.src = dataUrl;
-      })['catch'](function(){});
+      }));
       if (tokData.crop) applyTokenCrop(el, tokData.crop);
       zone.appendChild(el);
     } else {
@@ -2771,7 +2960,7 @@ function loadTierList(){
     // Restore rows (skip malformed rows/tokens rather than aborting)
     data.rows.forEach(function(rowData){
       if (!rowData || typeof rowData !== 'object') return;
-      var node = createRow({ label: rowData.label, color: rowData.color, image: rowData.image });
+      var node = createRow({ label: rowData.label, color: rowData.color || '#71717a', image: rowData.image });
       var drop = node.querySelector('.tier-drop');
       if (Array.isArray(rowData.tokens)) {
         rowData.tokens.forEach(function(tokData){ restoreToken(drop, tokData); });
@@ -2785,6 +2974,9 @@ function loadTierList(){
     }
     return true;
   } catch(e){
+    // Drop whatever was half-restored so it can't mix with the defaults
+    board.innerHTML = '';
+    tray.innerHTML = '';
     if (typeof showSaveToast === 'function') showSaveToast('Saved board was corrupted — starting fresh', true);
     return false;
   }
@@ -2792,13 +2984,30 @@ function loadTierList(){
 
 // Auto-save on changes (debounced)
 var _saveTimeout = null;
+var _saveFrozen = false; // set while the page reloads into a cleared/restored board
 function scheduleSave(){
   clearTimeout(_saveTimeout);
-  _saveTimeout = setTimeout(saveTierList, 800);
+  _saveTimeout = setTimeout(flushSave, 800);
   updateTrayCount();
   // Also trigger quadrant save if in quadrant mode
   if(typeof window.scheduleQuadrantSave === 'function') window.scheduleQuadrantSave();
 }
+
+// Write any pending change right now
+function flushSave(){
+  if (!_saveTimeout) return;
+  clearTimeout(_saveTimeout); _saveTimeout = null;
+  if (!_saveFrozen) saveTierList();
+}
+// Closing, reloading or leaving the app inside the debounce window must not
+// lose the last edit (phones may never bring the page back).
+function flushAllSaves(){
+  if (_saveFrozen) return;
+  flushSave();
+  if (typeof window.flushQuadrantSave === 'function') window.flushQuadrantSave();
+}
+on(window, 'pagehide', flushAllSaves);
+on(document, 'visibilitychange', function(){ if (document.visibilityState === 'hidden') flushAllSaves(); });
 
 /* ---------- Token counter ---------- */
 function updateTrayCount(){
@@ -3278,6 +3487,7 @@ function setCardStackPos(card, pos, animate){
   card.style.zIndex = 10 - pos;
   // Only the interactive top card is tabbable — back cards are visual filler
   card.setAttribute('tabindex', pos === 0 ? '0' : '-1');
+  $$('.prompt-card-btn', card).forEach(function(b){ b.setAttribute('tabindex', pos === 0 ? '0' : '-1'); });
   card.style.opacity = '1';
   if(pos===0){ card.style.transform='scale(1) translateY(0)'; }
   else if(pos===1){ card.style.transform='scale(.98) translateY(8px)'; }
@@ -3301,25 +3511,17 @@ function renderCardStack(){
   scheduleHint();
 }
 
-/* Advance the stack smoothly — promote existing cards, add new one at back */
-function advanceCardStack(){
+/* Advance the stack smoothly — promote existing cards, add new one at back.
+   flyingCard is the top card, already on its way off-screen. */
+function advanceCardStack(flyingCard){
   var container = $('#promptCards');
   if(!container) return;
   _deckIndex = (_deckIndex + 1) % TIER_PROMPTS.length;
 
-  // The top card (lastChild) is already flying off — remove it after transition
-  var flyingCard = container.lastElementChild;
-  if(flyingCard){
-    setTimeout(function(){ if(flyingCard.parentNode) flyingCard.parentNode.removeChild(flyingCard); }, 400);
-  }
+  setTimeout(function(){ if(flyingCard.parentNode) flyingCard.parentNode.removeChild(flyingCard); }, 400);
 
-  // Gather remaining cards (excluding the flying one)
-  var remaining = [];
-  var child = container.firstElementChild;
-  while(child){
-    if(child !== flyingCard) remaining.push(child);
-    child = child.nextElementSibling;
-  }
+  // Cards still in the stack — skipping quickly can leave several flying at once
+  var remaining = $$('.prompt-card', container).filter(function(c){ return !c.dataset.gone; });
 
   // Promote each remaining card up one position with animation
   // remaining[0] was pos 2 (back), remaining[1] was pos 1 (middle)
@@ -3339,14 +3541,21 @@ function advanceCardStack(){
 
   // Enable swipe on the new top card after promotion transition
   var newTop = remaining.length > 0 ? remaining[remaining.length - 1] : newCard;
-  // Small delay so the promotion transition is already underway
-  setTimeout(function(){ enableCardSwipe(newTop); }, 50);
+  enableCardSwipe(newTop);
+  // Keyboard focus moves on to the new top card instead of vanishing
+  var had = document.activeElement;
+  if(had && flyingCard.contains(had)){
+    var next = had.classList.contains('prompt-card-skip') ? $('.prompt-card-skip', newTop) : newTop;
+    try{ next.focus({preventScroll:true}); }catch(_){}
+  }
   scheduleHint();
 }
 
 /* Fly a card off-screen in a direction (-1 left / +1 right) */
 function flyOffCard(card, dir){
   var cardW = card.offsetWidth || 300;
+  card.dataset.gone = '1';
+  card.style.pointerEvents = 'none'; // the card underneath is live already
   card.style.transition = 'transform .5s cubic-bezier(.2,0,0,1), opacity .3s ease';
   card.style.transform = 'translateX(' + (dir * (cardW + 100)) + 'px) rotate(' + (dir * 16) + 'deg)';
   card.style.opacity = '0';
@@ -3370,7 +3579,7 @@ function confirmPromptUse(prompt, proceed){
 /* Shared "use this card" path for tap / swipe-right / keyboard / check button.
    springBackForConfirm returns a mid-gesture card to rest while the dialog is up. */
 function usePromptCard(card, springBackForConfirm){
-  if(!card) return;
+  if(!card || card.dataset.gone) return;
   var idx = parseInt(card.dataset.promptIndex, 10);
   var prompt = TIER_PROMPTS[idx];
   var needsConfirm = prompt && prompt.tiers && !!document.querySelector('.tier-drop .token');
@@ -3380,6 +3589,7 @@ function usePromptCard(card, springBackForConfirm){
     card.style.opacity = '1';
   }
   confirmPromptUse(prompt, function(){
+    if(card.dataset.gone) return; // a double tap applies it once
     flyOffCard(card, 1);
     setTimeout(function(){ applyPrompt(prompt); }, 250);
   });
@@ -3391,12 +3601,14 @@ function useCard(card){
 }
 /* Skip this card and advance to the next (x button / swipe-left) */
 function skipCard(card){
-  if(!card || card.dataset.stackPos !== '0') return;
+  if(!card || card.dataset.gone || card.dataset.stackPos !== '0') return;
   flyOffCard(card, -1);
-  advanceCardStack();
+  advanceCardStack(card);
 }
 
 function enableCardSwipe(card){
+  if(card._swipeOn) return;
+  card._swipeOn = true;
   /* #5 Spawn a Material ripple at pointer coordinates */
   function spawnRipple(card, ex, ey){
     var rect = card.getBoundingClientRect();
@@ -3411,6 +3623,7 @@ function enableCardSwipe(card){
   }
 
   on(card, 'pointerdown', function(e){
+    if(card.dataset.gone) return;
     if(e.button && e.button!==0) return;
     // Don't start drag/long-press on the inner skip/use buttons — let their click fire.
     if(e.target && e.target.closest && e.target.closest('.prompt-card-btn')) return;
@@ -3495,8 +3708,7 @@ function enableCardSwipe(card){
           usePromptCard(card, true);
         } else {
           // Left swipe = skip — promote existing cards smoothly
-          flyOffCard(card, -1);
-          advanceCardStack();
+          skipCard(card);
         }
       } else {
         springBack();
@@ -3513,14 +3725,15 @@ function enableCardSwipe(card){
 
   /* #10 Keyboard support — Enter/Space to apply, ArrowLeft to skip */
   on(card, 'keydown', function(e){
+    // Enter/Space on the skip/use buttons is their own click
+    if(e.target !== card) return;
     if(e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowRight'){
       e.preventDefault();
       vib(6);
       usePromptCard(card);
     } else if(e.key === 'ArrowLeft'){
       e.preventDefault();
-      flyOffCard(card, -1);
-      advanceCardStack();
+      skipCard(card);
     }
   });
 }
@@ -3544,6 +3757,14 @@ function hidePromptStack(){
   var wrap = $('#promptStack');
   if(wrap) wrap.classList.add('hidden');
   clearTimeout(_hintTimer);
+}
+
+/* Suggestions show only on the tier list, and only while the board is untitled */
+function syncPromptStack(){
+  var t = $('.board-title');
+  _promptUserSet = !!(t && t.textContent.trim());
+  var inTier = typeof window.currentChartMode !== 'function' || window.currentChartMode() === 'tier';
+  if(!_promptUserSet && inTier) showPromptStack(); else hidePromptStack();
 }
 
 /* ---------- Scrollable prompt list (long-press overlay) ---------- */
@@ -3719,6 +3940,8 @@ function applyPrompt(prompt){
     });
     uniformizeTierLabels();
     refreshRadialOptions();
+  } else {
+    pushHistory({ type: 'title', oldTitle: oldTitle });
   }
   scheduleSave();
 }
@@ -3756,32 +3979,18 @@ document.addEventListener('DOMContentLoaded', function start(){
   var titleEl = $('.board-title');
   if(titleEl){
     // Show or hide cards based on whether title exists
-    if(titleEl.textContent.trim()){
-      _promptUserSet = true;
-      hidePromptStack();
-    } else {
-      showPromptStack();
-    }
+    syncPromptStack();
 
     // On blur: if title is empty, show cards again
     on(titleEl, 'blur', function(){
       if(!titleEl.textContent.trim()){
         titleEl.textContent = '';
-        _promptUserSet = false;
-        showPromptStack();
+        syncPromptStack();
         scheduleSave();
       }
     });
     // On input: if cleared, show cards; if has text, hide cards
-    on(titleEl, 'input', function(){
-      if(!titleEl.textContent.trim()){
-        _promptUserSet = false;
-        showPromptStack();
-      } else {
-        _promptUserSet = true;
-        hidePromptStack();
-      }
-    });
+    on(titleEl, 'input', syncPromptStack);
   }
 
   // add tier
@@ -3859,6 +4068,7 @@ document.addEventListener('DOMContentLoaded', function start(){
   on($('#uploadBtn'), 'click', function(){
     $('#imageInput').click();
     if(imgDropdown) imgDropdown.classList.add('hidden');
+    syncDropdownChevron();
   });
   // Link option — reveal URL input inline
   on($('#linkOptBtn'), 'click', function(){
@@ -3871,6 +4081,7 @@ document.addEventListener('DOMContentLoaded', function start(){
   // Search images option
   on($('#searchImgBtn'), 'click', function(){
     if(imgDropdown) imgDropdown.classList.add('hidden');
+    syncDropdownChevron();
     if(window.ImageSearch) window.ImageSearch.open();
   });
 
@@ -3886,7 +4097,9 @@ document.addEventListener('DOMContentLoaded', function start(){
       }
       compressImage(file, 200, function(dataUrl){
         if (dataUrl) {
-          tray.insertBefore(buildImageToken(dataUrl, file.name), tray.firstChild);
+          var tok = buildImageToken(dataUrl, file.name);
+          tray.insertBefore(tok, tray.firstChild);
+          window.ensureImageKey(tok); // store the bytes right away
           scheduleSave();
         } else {
           showSaveToast("Couldn't read \""+(file.name||'image')+'"', true);
@@ -3902,8 +4115,8 @@ document.addEventListener('DOMContentLoaded', function start(){
     var urlInput = $('#imageUrlInput');
     var goBtn = $('#addUrlBtn');
     var url = urlInput ? urlInput.value.trim() : '';
-    if (!url) return;
-    if (url.indexOf('http') !== 0) {
+    if (!url || (goBtn && goBtn.disabled)) return; // already checking one
+    if (!/^https?:\/\//i.test(url)) {
       showSaveToast('URL must start with http:// or https://', true);
       return;
     }
@@ -3970,6 +4183,7 @@ document.addEventListener('DOMContentLoaded', function start(){
 
     var isOpen = false;
     var dragging = false;
+    var justDragged = false;
     var startY = 0;
     var currentH = 0;
     var maxH = 0;
@@ -3982,12 +4196,14 @@ document.addEventListener('DOMContentLoaded', function start(){
     function snapOpen(){
       measure();
       isOpen = true;
+      handle.setAttribute('aria-expanded', 'true');
       drawer.classList.add('animating','open');
       helpTrayEl.style.height = maxH + 'px';
       setTimeout(function(){ drawer.classList.remove('animating'); }, 460);
     }
     function snapClosed(){
       isOpen = false;
+      handle.setAttribute('aria-expanded', 'false');
       drawer.classList.add('animating');
       drawer.classList.remove('open');
       helpTrayEl.style.height = '0px';
@@ -3996,9 +4212,21 @@ document.addEventListener('DOMContentLoaded', function start(){
 
     // Click/tap toggle
     on(handle, 'click', function(e){
-      if(dragging) return;
+      // The click that ends a drag must not flip the drawer back
+      if(dragging || justDragged) return;
       if(isOpen) snapClosed(); else snapOpen();
     });
+    handle.setAttribute('role', 'button');
+    handle.setAttribute('tabindex', '0');
+    handle.setAttribute('aria-expanded', 'false');
+    handle.setAttribute('aria-controls', 'helpTray');
+    on(handle, 'keydown', function(e){
+      if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); handle.click(); }
+    });
+    // Text re-wraps when the window resizes or the phone rotates
+    on(window, 'resize', debounce(function(){
+      if(isOpen && !dragging){ measure(); helpTrayEl.style.height = maxH + 'px'; }
+    }, 150));
 
     // Drag interaction
     on(handle, 'pointerdown', function(e){
@@ -4049,8 +4277,10 @@ document.addEventListener('DOMContentLoaded', function start(){
         try{ handle.releasePointerCapture(e.pointerId); }catch(_){}
         document.removeEventListener('pointermove', onMove);
         document.removeEventListener('pointerup', onUp);
+        document.removeEventListener('pointercancel', onUp);
 
         if(!dragging) return; // let click handler deal with taps
+        justDragged = true; setTimeout(function(){ justDragged = false; }, 60);
 
         var finalH = parseFloat(helpTrayEl.style.height) || 0;
         // Use velocity + position to decide open/close
@@ -4061,6 +4291,7 @@ document.addEventListener('DOMContentLoaded', function start(){
 
       document.addEventListener('pointermove', onMove);
       document.addEventListener('pointerup', onUp);
+      document.addEventListener('pointercancel', onUp);
     });
 
     // Idle peek animation to hint interactivity
@@ -4097,8 +4328,9 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
   var placementTokensSeenFirstPlace = false;
   var tourDone = false;
 
-  // If the user already has content (returning via storage), don't onboard
-  if (document.querySelector('#tray .token')) {
+  // If the user already has content (returning via storage), don't onboard.
+  // (This runs before the board is built, so look at storage, not the page.)
+  if (lsGet(STORAGE_KEY)) {
     try { localStorage.setItem(KEY, '1'); } catch(_){}
     return;
   }
@@ -4218,7 +4450,9 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
       if (trayEl.querySelector('.token')) {
         obs.disconnect();
         teardownActive();
-        setTimeout(step2, 350);
+        // Already ranked someone? Then there's nothing left to explain here.
+        var ranked = document.querySelector('#tierBoard .tier-drop .token');
+        setTimeout(ranked ? step3 : step2, 350);
       }
     });
     obs.observe(trayEl, { childList: true });
@@ -4230,7 +4464,8 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || /^(localh
     if (tourDone) return;
     var firstRow = document.querySelector('#tierBoard .tier-row .tier-drop');
     if (!firstRow) return;
-    showStep(firstRow, 'Drag an item here to rank it.', false);
+    // Phones place from storage by tap, not by dragging
+    showStep(firstRow, isSmall() ? 'Tap an item in Image Storage, then pick its tier.' : 'Drag an item here to rank it.', false);
 
     // Dismiss as soon as any token enters any tier-drop zone
     var board = document.querySelector('#tierBoard');

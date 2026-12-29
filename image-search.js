@@ -36,9 +36,11 @@
   var selected   = {};   // src → {title}
   var seenKeys   = {};   // dedup across pages (by underlying file name)
   var searchSeq  = 0;    // bumps on every new query; stale responses are dropped
+  var autoLoads  = 0;    // pages fetched in a row without the user scrolling
   var activeCtl  = null; // AbortController for the request in flight
 
   var BATCH = 40;
+  var MAX_AUTO_LOADS = 5;
   var REQUEST_TIMEOUT = 15000; // slow/stalled networks get an error, not a spinner forever
 
   /* ---------- filename noise filter ---------- */
@@ -133,8 +135,7 @@
     /* infinite scroll */
     grid.addEventListener('scroll', function () {
       if (loading || !hasMore) return;
-      var remaining = grid.scrollHeight - grid.scrollTop - grid.clientHeight;
-      if (remaining < 240) doSearch(false);
+      if (nearBottom()) { autoLoads = 0; doSearch(false); }
     });
 
     document.addEventListener('keydown', function (e) {
@@ -142,6 +143,10 @@
       if (e.key === 'Escape') { close(); return; }
       if (e.key === 'Tab') trapTab(e);
     });
+  }
+
+  function nearBottom() {
+    return grid.scrollHeight - grid.scrollTop - grid.clientHeight < 240;
   }
 
   /* Keep keyboard focus inside the modal while it's open. */
@@ -176,9 +181,11 @@
     overlay.inert = true;
     overlay.setAttribute('aria-hidden', 'true');
     document.body.style.overflow = '';
-    // Return focus to whatever opened the modal
+    // Return focus to whatever opened the modal — usually an item in the image
+    // menu, which has closed since, so fall back to the menu's button.
+    if (!_lastFocus || !_lastFocus.offsetParent) _lastFocus = document.querySelector('#addImageBtn');
     if (_lastFocus && typeof _lastFocus.focus === 'function') {
-      try { _lastFocus.focus(); } catch (e) {}
+      try { _lastFocus.focus({ preventScroll: true }); } catch (e) {}
     }
     _lastFocus = null;
   }
@@ -187,7 +194,8 @@
 
   /* ---------- search orchestrator ---------- */
   function doSearch(fresh) {
-    var q = input.value.trim();
+    // Later pages belong to the search on screen, whatever is typed by now
+    var q = fresh ? input.value.trim() : query;
     if (!q) return;
     if (fresh) {
       // A new query supersedes anything still loading (e.g. fixing a typo on
@@ -196,7 +204,7 @@
       if (activeCtl) { try { activeCtl.abort(); } catch (e) {} activeCtl = null; }
       loading = false;
       page = 0; query = q; grid.innerHTML = ''; selected = {};
-      seenKeys = {}; updateSelCount(); hasMore = true;
+      seenKeys = {}; updateSelCount(); hasMore = true; autoLoads = 0;
       grid.scrollTop = 0;
     }
     if (loading || !hasMore) return;
@@ -272,6 +280,13 @@
       renderResults(merged);
       hasMore = wiki.more || commons.more;
       page++;
+
+      // Filtering can leave a page too short to scroll (or empty), and then no
+      // scroll event would ever ask for the next one — fetch it right away.
+      if (hasMore && nearBottom() && !overlay.classList.contains('hidden')) {
+        if (autoLoads < MAX_AUTO_LOADS) { autoLoads++; doSearch(false); return; }
+        if (!merged.length) hasMore = false;
+      }
 
       var hasCards = !!grid.querySelector('.img-search-card');
       if (!hasCards) {

@@ -270,7 +270,7 @@ body,.panel,.btn,.tier-drop,.tier-label,.tray-well,.action-bar,.action-icon,.act
 .confirm-ok.arming{opacity:.55;pointer-events:none;filter:saturate(.6)}
 
 /* ---------- Creator ---------- */
-.creator-grid{display:grid;gap:0}
+.creator-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:0}
 
 /* Unified action bar */
 .action-bar{
